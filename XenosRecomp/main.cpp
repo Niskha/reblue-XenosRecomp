@@ -2,7 +2,11 @@
 #include "shader_recompiler.h"
 #include "dxc_compiler.h"
 
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <mutex>
+#include <string>
 #include <vector>
 
 static std::unique_ptr<uint8_t[]> readAllBytes(const char* filePath, size_t& fileSize)
@@ -24,14 +28,90 @@ static void writeAllBytes(const char* filePath, const void* data, size_t dataSiz
     fclose(file);
 }
 
+// One WGSL module: a shader with one specialization variant baked in. naga 22 can't convert WGSL
+// override constants (SpecConstantOp), so every subset of a shader's spec-constant bits is its own
+// module, and the renderer picks the one matching the bits it needs.
+struct WgslVariant
+{
+    uint32_t specConstants = 0;
+    std::string code;
+};
+
 struct RecompiledShader
 {
     uint8_t* data = nullptr;
     IDxcBlob* dxil = nullptr;
     std::vector<uint8_t> spirv;
+    std::vector<WgslVariant> wgsl;
     uint32_t specConstantsMask = 0;
     std::string sourceName;
 };
+
+// Every subset of mask's bits, 0 first.
+static std::vector<uint32_t> specConstantVariants(uint32_t mask)
+{
+    std::vector<uint32_t> variants;
+    uint32_t subset = 0;
+    do
+    {
+        variants.push_back(subset);
+        subset = (subset - mask) & mask;
+    } while (subset != 0);
+    return variants;
+}
+
+static std::string readAllText(const std::filesystem::path& path)
+{
+    std::ifstream stream(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+}
+
+// Single-quotes a path for the shell; false if it holds a quote, which would break out of it.
+static bool shellQuote(const std::filesystem::path& path, std::string& out)
+{
+    std::string s = path.string();
+    if (s.find('\'') != std::string::npos)
+        return false;
+    out = "'" + s + "'";
+    return true;
+}
+
+// SPIR-V to WGSL with naga, then the fixes Chrome's WGSL compiler (Tint) needs:
+// - naga prints FLT_MAX as a decimal slightly above the f32 range, which Tint rejects, so it is
+//   written as the exact hex literal;
+// - recompiled shaders sample textures under branches on constants that WGSL's uniformity analysis
+//   can't prove uniform (it rejects textureSample there), so derivative_uniformity is turned off, as
+//   D3D and Vulkan never checked it.
+// Returns an error, or an empty string on success.
+static std::string convertToWgsl(const std::string& naga, const std::filesystem::path& workDir, const std::string& stem,
+    const void* spirv, size_t spirvSize, std::string& wgsl)
+{
+    const std::filesystem::path spvPath = workDir / (stem + ".spv");
+    const std::filesystem::path wgslPath = workDir / (stem + ".wgsl");
+    const std::filesystem::path logPath = workDir / (stem + ".log");
+    writeAllBytes(spvPath.string().c_str(), spirv, spirvSize);
+
+    std::string nagaQuoted, spvQuoted, wgslQuoted, logQuoted;
+    if (!shellQuote(naga, nagaQuoted) || !shellQuote(spvPath, spvQuoted) || !shellQuote(wgslPath, wgslQuoted) ||
+        !shellQuote(logPath, logQuoted))
+        return "path-with-quote";
+
+    const std::string command = fmt::format("{} --input-kind spv --keep-coordinate-space {} {} > {} 2>&1",
+        nagaQuoted, spvQuoted, wgslQuoted, logQuoted);
+    if (std::system(command.c_str()) != 0)
+        return "naga-failed: " + readAllText(logPath);
+
+    wgsl = readAllText(wgslPath);
+    constexpr std::string_view nagaFltMax = "340282350000000000000000000000000000000f";
+    for (size_t at = wgsl.find(nagaFltMax); at != std::string::npos; at = wgsl.find(nagaFltMax, at))
+        wgsl.replace(at, nagaFltMax.size(), "0x1.fffffep+127f");
+    wgsl.insert(0, "diagnostic(off, derivative_uniformity);\n");
+
+    std::filesystem::remove(spvPath);
+    std::filesystem::remove(wgslPath);
+    std::filesystem::remove(logPath);
+    return {};
+}
 
 // Per-shader recompile failures, collected from the parallel loop and reported before exit.
 struct ShaderFailure
@@ -82,6 +162,18 @@ int main(int argc, char** argv)
         hlslDumpDir = argv[4];
     else if (const char* env = std::getenv("XENOS_RECOMP_HLSL_DUMP"))
         hlslDumpDir = env;
+
+    // A WebGPU build sets XENOS_RECOMP_NAGA to a naga executable: each shader then also becomes WGSL
+    // (g_compressedWgslCache). Without it the output is what it always was.
+    std::string naga;
+    if (const char* env = std::getenv("XENOS_RECOMP_NAGA"))
+        naga = env;
+    std::filesystem::path wgslWorkDir;
+    if (!naga.empty())
+    {
+        wgslWorkDir = std::filesystem::path(output).parent_path() / "xenos_recomp_wgsl";
+        std::filesystem::create_directories(wgslWorkDir);
+    }
 
     size_t includeSize = 0;
     auto includeData = readAllBytes(includeInput, includeSize);
@@ -209,6 +301,34 @@ int main(int argc, char** argv)
 
                 spirv->Release();
 
+                if (!naga.empty())
+                {
+                    for (uint32_t variant : specConstantVariants(recompiler.specConstantsMask))
+                    {
+                        const std::wstring define = L"-DWEBGPU_SPEC_CONSTANTS=" + std::to_wstring(variant) + L"u";
+                        IDxcBlob* webgpuSpirv = dxcCompiler.compile(recompiler.out, recompiler.isPixelShader, false, true,
+                            true, define.c_str());
+                        if (webgpuSpirv == nullptr)
+                        {
+                            recordFailure("dxc-webgpu-spirv-compile-failed");
+                            return;
+                        }
+
+                        WgslVariant wgsl{variant, {}};
+                        const std::string error = convertToWgsl(naga, wgslWorkDir, fmt::format("{:016X}_{:X}", hash, variant),
+                            webgpuSpirv->GetBufferPointer(), webgpuSpirv->GetBufferSize(), wgsl.code);
+                        webgpuSpirv->Release();
+                        if (!error.empty())
+                        {
+                            fmt::println(stderr, "hash=0x{:016X} variant=0x{:X}: {}", hash, variant, error);
+                            recordFailure("wgsl-conversion-failed");
+                            return;
+                        }
+
+                        shader.wgsl.push_back(std::move(wgsl));
+                    }
+                }
+
                 size_t currentProgress = ++progress;
                 if ((currentProgress % 10) == 0 || (currentProgress == shaders.size() - 1))
                     fmt::println("Recompiling shaders... {}%", currentProgress / float(shaders.size()) * 100.0f);
@@ -284,6 +404,44 @@ int main(int argc, char** argv)
         f.println("const size_t g_spirvCacheCompressedSize = {};", spirvCompressed.size());
         f.println("const size_t g_spirvCacheDecompressedSize = {};", spirv.size());
         f.println("const size_t g_shaderCacheEntryCount = {};", shaders.size());
+
+        if (!naga.empty())
+        {
+            // Sorted by hash, then by spec constants: the shaders map is ordered and each shader's variants
+            // come in increasing order. Each module is NUL-terminated in the cache; size leaves the NUL out.
+            fmt::println("Compressing WGSL cache...");
+
+            std::string wgsl;
+            size_t variantCount = 0;
+            f.println("const WgslCacheEntry g_wgslCacheEntries[] = {{");
+            for (auto& [hash, shader] : shaders)
+            {
+                std::vector<WgslVariant> variants = shader.wgsl;
+                std::sort(variants.begin(), variants.end(),
+                    [](const WgslVariant& lhs, const WgslVariant& rhs) { return lhs.specConstants < rhs.specConstants; });
+                for (const auto& variant : variants)
+                {
+                    f.println("\t{{ 0x{:X}, {}, {}, {} }},", hash, variant.specConstants, wgsl.size(), variant.code.size());
+                    wgsl += variant.code;
+                    wgsl += '\0';
+                    ++variantCount;
+                }
+            }
+            f.println("}};");
+            f.println("const size_t g_wgslCacheEntryCount = {};", variantCount);
+
+            std::vector<uint8_t> wgslCompressed(ZSTD_compressBound(wgsl.size()));
+            wgslCompressed.resize(ZSTD_compress(wgslCompressed.data(), wgslCompressed.size(), wgsl.data(), wgsl.size(), level));
+
+            f.print("const uint8_t g_compressedWgslCache[] = {{");
+            for (auto data : wgslCompressed)
+                f.print("{},", data);
+            f.println("}};");
+            f.println("const size_t g_wgslCacheCompressedSize = {};", wgslCompressed.size());
+            f.println("const size_t g_wgslCacheDecompressedSize = {};", wgsl.size());
+
+            std::filesystem::remove_all(wgslWorkDir);
+        }
 
         writeAllBytes(output, f.out.data(), f.out.size());
     }

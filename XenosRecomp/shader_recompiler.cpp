@@ -133,6 +133,13 @@ static constexpr std::pair<DeclUsage, size_t> INTERPOLATORS[] =
     { DeclUsage::Color, 1 }
 };
 
+// No game shader uses TEXCOORD8-15; WebGPU builds drop them to stay within the default
+// maxInterStageShaderVariables (16). A shader that did use one would fail to compile.
+static bool isWebGpuDroppedInterpolator(DeclUsage usage, size_t usageIndex)
+{
+    return usage == DeclUsage::TexCoord && usageIndex >= 8;
+}
+
 static constexpr std::string_view TEXTURE_DIMENSIONS[] = 
 {
     "2D",
@@ -1295,7 +1302,7 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
     const auto constantTableContainer = reinterpret_cast<const ConstantTableContainer*>(shaderData + shaderContainer->constantTableOffset);
     constantTableData = reinterpret_cast<const uint8_t*>(&constantTableContainer->constantTable);
 
-    out += "#ifdef __spirv__\n\n";
+    out += "#if defined(__spirv__) && !defined(__WEBGPU__)\n\n";
 
 #ifdef UNLEASHED_RECOMP
     bool isMetaInstancer = false;
@@ -1406,15 +1413,36 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
 
     out += "\n#else\n\n";
 
-    println("cbuffer {}ShaderConstants : register(b{}, space4)", isPixelShader ? "Pixel" : "Vertex", isPixelShader ? 1 : 0);
+    // WebGPU: descriptor "indices" name the fixed per-slot texture and sampler bindings.
+    out += "#ifdef __WEBGPU__\n";
+    for (uint32_t r = 0; r < 16; r++)
+    {
+        auto named = samplers.find(r);
+        std::string name = (named != samplers.end()) ? std::string(named->second) : fmt::format("s{}", r);
+        for (size_t j = 0; j < std::size(TEXTURE_DIMENSIONS); j++)
+            println("#define {}_Texture{}DescriptorIndex g_Texture{}_{}", name, TEXTURE_DIMENSIONS[j], TEXTURE_DIMENSIONS[j], r);
+        println("#define {}_SamplerDescriptorIndex g_Sampler_{}", name, r);
+    }
+    out += "#endif\n\n";
+
+    println("cbuffer {}ShaderConstants : register(b{}, CONSTANT_BUFFER_SPACE)", isPixelShader ? "Pixel" : "Vertex", isPixelShader ? 1 : 0);
     out += "{\n";
 
+    // dxc's SPIR-V backend rejects packoffsets that go backwards, so emit members in register order.
+    std::vector<const ConstantInfo*> float4Members;
     for (uint32_t i = 0; i < constantTableContainer->constantTable.constants; i++)
     {
         const auto constantInfo = reinterpret_cast<const ConstantInfo*>(
             constantTableData + constantTableContainer->constantTable.constantInfo + i * sizeof(ConstantInfo));
-
         if (constantInfo->registerSet == RegisterSet::Float4)
+            float4Members.push_back(constantInfo);
+    }
+    std::stable_sort(float4Members.begin(), float4Members.end(), [](const ConstantInfo* lhs, const ConstantInfo* rhs)
+        { return lhs->registerIndex.get() < rhs->registerIndex.get(); });
+
+    uint32_t nextRegister = 0;
+    for (const ConstantInfo* constantInfo : float4Members)
+    {
         {
 #ifdef REBLUE_RECOMP
             // Only the alias winner gets a packoffset slot; a loser would overlap it in the cbuffer and fail DXC.
@@ -1424,6 +1452,16 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
 #endif
 
             const char* constantName = reinterpret_cast<const char*>(constantTableData + constantInfo->name);
+
+            // naga's WGSL output drops SPIR-V member offsets, so WebGPU builds pad the gaps
+            // explicitly and WGSL's implicit layout lands on the same packoffsets.
+            const uint32_t registerIndex = constantInfo->registerIndex.get();
+            if (registerIndex > nextRegister)
+            {
+                println("#ifdef __WEBGPU__\n\tfloat4 webgpuPadding{0}[{1}] : packoffset(c{0});\n#endif",
+                    nextRegister, registerIndex - nextRegister);
+            }
+            nextRegister = std::max<uint32_t>(nextRegister, registerIndex + constantInfo->registerCount.get());
 
             print("\tfloat4 {}", constantName);
 
@@ -1442,8 +1480,9 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
 
     out += "};\n\n";
 
-    out += "cbuffer SharedConstants : register(b2, space4)\n";
+    out += "cbuffer SharedConstants : register(b2, CONSTANT_BUFFER_SPACE)\n";
     out += "{\n";
+    out += "#ifndef __WEBGPU__\n";
 
     for (uint32_t i = 0; i < constantTableContainer->constantTable.constants; i++)
     {
@@ -1481,6 +1520,7 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
     }
 #endif
 
+    out += "#endif\n";
     out += "\tDEFINE_SHARED_CONSTANTS();\n";
     out += "};\n\n";
 
@@ -1532,7 +1572,12 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
 #else
             const char* interpolation = "";
 #endif
+            const bool dropped = isWebGpuDroppedInterpolator(usage, usageIndex);
+            if (dropped)
+                out += "#ifndef __WEBGPU__\n";
             println("\tin {3}float4 i{0}{1} : {2}{1},", USAGE_VARIABLES[uint32_t(usage)], usageIndex, USAGE_SEMANTICS[uint32_t(usage)], interpolation);
+            if (dropped)
+                out += "#endif\n";
         }
 
         out += "#ifdef __spirv__\n";
@@ -1607,7 +1652,14 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
         out += "\tout float4 oPos : SV_Position";
 
         for (auto& [usage, usageIndex] : INTERPOLATORS)
+        {
+            const bool dropped = isWebGpuDroppedInterpolator(usage, usageIndex);
+            if (dropped)
+                out += "\n#ifndef __WEBGPU__\n";
             print(",\n\tout float4 o{0}{1} : {2}{1}", USAGE_VARIABLES[uint32_t(usage)], usageIndex, USAGE_SEMANTICS[uint32_t(usage)]);
+            if (dropped)
+                out += "\n#endif\n";
+        }
     }
 
     out += ")\n";
@@ -1746,7 +1798,14 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
     #endif
 
         for (auto& [usage, usageIndex] : INTERPOLATORS)
+        {
+            const bool dropped = isWebGpuDroppedInterpolator(usage, usageIndex);
+            if (dropped)
+                out += "#ifndef __WEBGPU__\n";
             println("\to{}{} = 0.0;", USAGE_VARIABLES[uint32_t(usage)], usageIndex);
+            if (dropped)
+                out += "#endif\n";
+        }
 
         out += "\n";
     }

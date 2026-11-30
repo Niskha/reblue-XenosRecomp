@@ -31,7 +31,7 @@
 #define FLT_MIN asfloat(0xff7fffff)
 #define FLT_MAX asfloat(0x7f7fffff)
 
-#ifdef __spirv__
+#if defined(__spirv__) && !defined(__WEBGPU__)
 
 struct PushConstants
 {
@@ -71,7 +71,44 @@ struct PushConstants
 
 #else
 
-#ifdef REBLUE_RECOMP
+#ifdef __WEBGPU__
+// The recompiler emits clamp(rcp(x), FLT_MIN, FLT_MAX). When dxc folds x to a constant zero,
+// naga's WGSL keeps 1.0 / 0.0 as a const-expression, which overflows f32 and fails shader
+// creation. Return the clamped value (+-FLT_MAX) directly for zero; other inputs are unchanged.
+#define rcp(x) select((x) == 0.0, asfloat((asuint(x) & 0x80000000u) | 0x7f7fffffu), 1.0 / (x))
+#define rsqrt(x) select((x) == 0.0, asfloat((asuint(x) & 0x80000000u) | 0x7f7fffffu), 1.0 / sqrt(x))
+#endif
+
+#if defined(REBLUE_RECOMP) && defined(__WEBGPU__)
+// WebGPU: same byte layout as the D3D12 path; the float2s at bytes 292 and 356 are
+// split into scalars because WGSL requires 8-byte alignment for vec2<f32>, and gaps are
+// explicit members because naga's WGSL output drops SPIR-V member offsets.
+#define DEFINE_SHARED_CONSTANTS() \
+    float4 webgpuSharedPadding0[16] : packoffset(c0); \
+    uint4 g_BooleansArr[2] : packoffset(c16); \
+    uint g_SwappedTexcoords : packoffset(c18.x); \
+    float g_HalfPixelOffsetX : packoffset(c18.y); \
+    float g_HalfPixelOffsetY : packoffset(c18.z); \
+    float g_AlphaThreshold : packoffset(c18.w); \
+    uint g_SwappedNormals : packoffset(c19.x); \
+    uint g_SwappedBinormals : packoffset(c19.y); \
+    uint g_SwappedTangents : packoffset(c19.z); \
+    uint g_SwappedBlendWeights : packoffset(c19.w); \
+    uint g_SwappedPositions : packoffset(c20.x); \
+    uint g_SintTexcoords : packoffset(c20.y); \
+    float g_ShadowPcfScale : packoffset(c20.z); \
+    float webgpuSharedPadding1 : packoffset(c20.w); \
+    float webgpuSharedPadding2 : packoffset(c21.x); \
+    float webgpuSharedPadding3 : packoffset(c21.y); \
+    float2 g_PixelScaleInv : packoffset(c21.z); \
+    uint g_ScaledFetchSlots : packoffset(c22.x); \
+    float g_FetchScaleX : packoffset(c22.y); \
+    float g_FetchScaleY : packoffset(c22.z);
+
+#define g_HalfPixelOffset float2(g_HalfPixelOffsetX, g_HalfPixelOffsetY)
+#define g_FetchScale float2(g_FetchScaleX, g_FetchScaleY)
+#define g_Booleans(i) (g_BooleansArr[(i) / 4][(i) % 4])
+#elif defined(REBLUE_RECOMP)
 #define DEFINE_SHARED_CONSTANTS() \
     uint4 g_BooleansArr[2] : packoffset(c16); \
     uint g_SwappedTexcoords : packoffset(c18.x); \
@@ -97,7 +134,21 @@ struct PushConstants
     float g_AlphaThreshold : packoffset(c17.x);
 #endif
 
+#ifdef __WEBGPU__
+#ifdef WEBGPU_SPEC_CONSTANTS
+// Specialization variant baked in at compile time.
+#define g_SpecConstants() (WEBGPU_SPEC_CONSTANTS)
+#else
+// Becomes a WGSL pipeline-overridable constant (override, @id(0)).
+[[vk::constant_id(0)]] const uint g_SpecConstantsValue = 0;
+#define g_SpecConstants() g_SpecConstantsValue
+#endif
+// Constant buffers: bind group 0 (b0 vertex, b1 pixel, b2 shared).
+#define CONSTANT_BUFFER_SPACE space0
+#else
 uint g_SpecConstants();
+#define CONSTANT_BUFFER_SPACE space4
+#endif
 
 #endif
 
@@ -109,10 +160,44 @@ uint g_SpecConstants();
 #define FETCH_OFFSET_SCALE(slot) (((g_ScaledFetchSlots >> (slot)) & 1u) != 0 ? g_FetchScale : float2(1.0, 1.0))
 #endif
 
+#ifdef __WEBGPU__
+// One fixed binding per fetch slot (0-15) and dimension instead of bindless heaps.
+// Bind group 1: 2D at bindings 0-15, 3D at 16-31, cube at 32-47. Bind group 2: samplers 0-15.
+// dxc drops the declarations a shader does not reference.
+#define WEBGPU_FETCH_SLOT(N, N3D, NCUBE) \
+    [[vk::binding(N, 1)]] Texture2D<float4> g_Texture2D_##N; \
+    [[vk::binding(N3D, 1)]] Texture3D<float4> g_Texture3D_##N; \
+    [[vk::binding(NCUBE, 1)]] TextureCube<float4> g_TextureCube_##N; \
+    [[vk::binding(N, 2)]] SamplerState g_Sampler_##N;
+WEBGPU_FETCH_SLOT(0, 16, 32) WEBGPU_FETCH_SLOT(1, 17, 33) WEBGPU_FETCH_SLOT(2, 18, 34) WEBGPU_FETCH_SLOT(3, 19, 35)
+WEBGPU_FETCH_SLOT(4, 20, 36) WEBGPU_FETCH_SLOT(5, 21, 37) WEBGPU_FETCH_SLOT(6, 22, 38) WEBGPU_FETCH_SLOT(7, 23, 39)
+WEBGPU_FETCH_SLOT(8, 24, 40) WEBGPU_FETCH_SLOT(9, 25, 41) WEBGPU_FETCH_SLOT(10, 26, 42) WEBGPU_FETCH_SLOT(11, 27, 43)
+WEBGPU_FETCH_SLOT(12, 28, 44) WEBGPU_FETCH_SLOT(13, 29, 45) WEBGPU_FETCH_SLOT(14, 30, 46) WEBGPU_FETCH_SLOT(15, 31, 47)
+
+// The recompiler's <name>_Texture<dim>DescriptorIndex macros expand to the slot's objects.
+#define TEXTURE2D_ARG Texture2D<float4>
+#define TEXTURE3D_ARG Texture3D<float4>
+#define TEXTURECUBE_ARG TextureCube<float4>
+#define SAMPLER_ARG SamplerState
+#define TEXTURE2D(x) (x)
+#define TEXTURE3D(x) (x)
+#define TEXTURECUBE(x) (x)
+#define SAMPLER(x) (x)
+#else
 Texture2D<float4> g_Texture2DDescriptorHeap[] : register(t0, space0);
 Texture3D<float4> g_Texture3DDescriptorHeap[] : register(t0, space1);
 TextureCube<float4> g_TextureCubeDescriptorHeap[] : register(t0, space2);
 SamplerState g_SamplerDescriptorHeap[] : register(s0, space3);
+
+#define TEXTURE2D_ARG uint
+#define TEXTURE3D_ARG uint
+#define TEXTURECUBE_ARG uint
+#define SAMPLER_ARG uint
+#define TEXTURE2D(x) g_Texture2DDescriptorHeap[x]
+#define TEXTURE3D(x) g_Texture3DDescriptorHeap[x]
+#define TEXTURECUBE(x) g_TextureCubeDescriptorHeap[x]
+#define SAMPLER(x) g_SamplerDescriptorHeap[x]
+#endif
 
 uint2 getTexture2DDimensions(Texture2D<float4> texture)
 {
@@ -121,23 +206,23 @@ uint2 getTexture2DDimensions(Texture2D<float4> texture)
     return dimensions;
 }
 
-float4 tfetch2D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
+float4 tfetch2D(TEXTURE2D_ARG resourceDescriptorIndex, SAMPLER_ARG samplerDescriptorIndex, float2 texCoord, float2 offset)
 {
-    Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
-    return texture.Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], texCoord + offset / getTexture2DDimensions(texture));
+    Texture2D<float4> texture = TEXTURE2D(resourceDescriptorIndex);
+    return texture.Sample(SAMPLER(samplerDescriptorIndex), texCoord + offset / getTexture2DDimensions(texture));
 }
 
-float2 getWeights2D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
+float2 getWeights2D(TEXTURE2D_ARG resourceDescriptorIndex, SAMPLER_ARG samplerDescriptorIndex, float2 texCoord, float2 offset)
 {
-    Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
+    Texture2D<float4> texture = TEXTURE2D(resourceDescriptorIndex);
     return select(isnan(texCoord), 0.0, frac(texCoord * getTexture2DDimensions(texture) + offset - 0.5));
 }
 
 #ifdef REBLUE_RECOMP
 // Bilinear-filtered shadow compare over the four neighboring depth texels.
-float shadowCmp2D(uint resourceDescriptorIndex, float2 texCoord, float ref)
+float shadowCmp2D(TEXTURE2D_ARG resourceDescriptorIndex, float2 texCoord, float ref)
 {
-    Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
+    Texture2D<float4> texture = TEXTURE2D(resourceDescriptorIndex);
     int2 dimensions = int2(getTexture2DDimensions(texture));
     float2 coord = texCoord * dimensions - 0.5;
     float2 weights = frac(coord);
@@ -193,10 +278,10 @@ float h1(float a)
     return 1.0f + w3(a) / (w2(a) + w3(a)) + 0.5f;
 }
 
-float4 tfetch2DBicubic(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
+float4 tfetch2DBicubic(TEXTURE2D_ARG resourceDescriptorIndex, SAMPLER_ARG samplerDescriptorIndex, float2 texCoord, float2 offset)
 {
-    Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
-    SamplerState samplerState = g_SamplerDescriptorHeap[samplerDescriptorIndex];
+    Texture2D<float4> texture = TEXTURE2D(resourceDescriptorIndex);
+    SamplerState samplerState = SAMPLER(samplerDescriptorIndex);
     uint2 dimensions = getTexture2DDimensions(texture);
     
     float x = texCoord.x * dimensions.x + offset.x;
@@ -225,9 +310,9 @@ float4 tfetch2DBicubic(uint resourceDescriptorIndex, uint samplerDescriptorIndex
     return r;
 }
 
-float4 tfetch3D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord)
+float4 tfetch3D(TEXTURE3D_ARG resourceDescriptorIndex, SAMPLER_ARG samplerDescriptorIndex, float3 texCoord)
 {
-    return g_Texture3DDescriptorHeap[resourceDescriptorIndex].Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], texCoord);
+    return TEXTURE3D(resourceDescriptorIndex).Sample(SAMPLER(samplerDescriptorIndex), texCoord);
 }
 
 struct CubeMapData
@@ -243,9 +328,9 @@ struct CubeMapData
     uint cubeMapIndex;
 };
 
-float4 tfetchCube(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData)
+float4 tfetchCube(TEXTURECUBE_ARG resourceDescriptorIndex, SAMPLER_ARG samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData)
 {
-    return g_TextureCubeDescriptorHeap[resourceDescriptorIndex].Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], cubeMapData.cubeMapDirections[texCoord.z]);
+    return TEXTURECUBE(resourceDescriptorIndex).Sample(SAMPLER(samplerDescriptorIndex), cubeMapData.cubeMapDirections[texCoord.z]);
 }
 
 #ifdef REBLUE_RECOMP
@@ -327,9 +412,9 @@ float4 max4(float4 src0)
     return max(max(src0.x, src0.y), max(src0.z, src0.w));
 }
 
-float2 getPixelCoord(uint resourceDescriptorIndex, float2 texCoord)
+float2 getPixelCoord(TEXTURE2D_ARG resourceDescriptorIndex, float2 texCoord)
 {
-    return getTexture2DDimensions(g_Texture2DDescriptorHeap[resourceDescriptorIndex]) * texCoord;
+    return getTexture2DDimensions(TEXTURE2D(resourceDescriptorIndex)) * texCoord;
 }
 
 float computeMipLevel(float2 pixelCoord)

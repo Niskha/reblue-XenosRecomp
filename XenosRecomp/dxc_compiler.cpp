@@ -11,7 +11,8 @@ DxcCompiler::~DxcCompiler()
     dxcCompiler->Release();
 }
 
-IDxcBlob* DxcCompiler::compile(const std::string& shaderSource, bool compilePixelShader, bool compileLibrary, bool compileSpirv)
+IDxcBlob* DxcCompiler::compile(const std::string& shaderSource, bool compilePixelShader, bool compileLibrary, bool compileSpirv,
+    bool webgpu, const wchar_t* webgpuSpecConstants)
 {
     DxcBuffer source{};
     source.Ptr = shaderSource.c_str();
@@ -43,8 +44,18 @@ IDxcBlob* DxcCompiler::compile(const std::string& shaderSource, bool compilePixe
         args[argCount++] = L"-spirv";
         args[argCount++] = L"-fvk-use-dx-layout";
 
-        if (!compilePixelShader)
+        if (webgpu)
+        {
+            // WebGPU: constant buffers and fixed texture bindings instead of device addresses and
+            // bindless heaps (shader_common.h); WebGPU's clip space is D3D's, so no Y inversion.
+            args[argCount++] = L"-D__WEBGPU__";
+            if (webgpuSpecConstants != nullptr)
+                args[argCount++] = webgpuSpecConstants;
+        }
+        else if (!compilePixelShader)
+        {
             args[argCount++] = L"-fvk-invert-y";
+        }
     }
     else
     {
