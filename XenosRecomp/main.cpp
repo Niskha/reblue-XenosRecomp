@@ -76,12 +76,69 @@ static bool shellQuote(const std::filesystem::path& path, std::string& out)
     return true;
 }
 
+// Member offsets of each uniform block in a SPIR-V module, keyed by (descriptor set << 16) |
+// binding. A block that is a single struct at offset 0 (how naga wraps a WGSL uniform struct) is
+// replaced by that struct. False for a malformed module.
+static bool uniformLayouts(const uint8_t* data, size_t size, std::map<uint32_t, std::vector<uint32_t>>& layouts)
+{
+    if (size % 4 != 0 || size < 20)
+        return false;
+    std::vector<uint32_t> words(size / 4);
+    memcpy(words.data(), data, size);
+    if (words[0] != 0x07230203)
+        return false;
+
+    std::unordered_map<uint32_t, uint32_t> sets, bindings, pointees, variables;
+    std::unordered_map<uint32_t, std::map<uint32_t, uint32_t>> offsets; // struct -> member -> offset
+    std::unordered_map<uint32_t, std::vector<uint32_t>> members;          // struct -> member types
+    for (size_t at = 5; at < words.size();)
+    {
+        const uint32_t opcode = words[at] & 0xFFFF;
+        const uint32_t count = words[at] >> 16;
+        if (count == 0 || at + count > words.size())
+            return false;
+        const uint32_t* op = &words[at];
+        if (opcode == 71 && count >= 4 && op[2] == 34) // OpDecorate DescriptorSet
+            sets[op[1]] = op[3];
+        else if (opcode == 71 && count >= 4 && op[2] == 33) // OpDecorate Binding
+            bindings[op[1]] = op[3];
+        else if (opcode == 72 && count >= 5 && op[3] == 35) // OpMemberDecorate Offset
+            offsets[op[1]][op[2]] = op[4];
+        else if (opcode == 30) // OpTypeStruct
+            members[op[1]].assign(op + 2, op + count);
+        else if (opcode == 32 && count >= 4 && op[2] == 2) // OpTypePointer Uniform
+            pointees[op[1]] = op[3];
+        else if (opcode == 59 && count >= 4 && op[3] == 2) // OpVariable Uniform
+            variables[op[2]] = op[1];
+        at += count;
+    }
+
+    for (const auto& [variable, pointer] : variables)
+    {
+        auto pointee = pointees.find(pointer);
+        if (pointee == pointees.end() || !sets.count(variable) || !bindings.count(variable))
+            continue;
+        uint32_t type = pointee->second;
+        const auto& typeOffsets = offsets[type];
+        if (typeOffsets.size() == 1 && typeOffsets.begin()->second == 0 && members[type].size() == 1 &&
+            offsets.count(members[type][0]))
+            type = members[type][0];
+        std::vector<uint32_t>& layout = layouts[(sets[variable] << 16) | bindings[variable]];
+        for (const auto& [member, offset] : offsets[type])
+            layout.push_back(offset);
+    }
+    return true;
+}
+
 // SPIR-V to WGSL with naga, then the fixes Chrome's WGSL compiler (Tint) needs:
 // - naga prints FLT_MAX as a decimal slightly above the f32 range, which Tint rejects, so it is
 //   written as the exact hex literal;
 // - recompiled shaders sample textures under branches on constants that WGSL's uniformity analysis
 //   can't prove uniform (it rejects textureSample there), so derivative_uniformity is turned off, as
 //   D3D and Vulkan never checked it.
+// Then the WGSL goes back to SPIR-V with naga, and every uniform block's member offsets must equal
+// dxc's: naga 22 writes WGSL structs without SPIR-V's offsets, so a gap the HLSL didn't pad would
+// silently move constants, which nothing else would catch.
 // Returns an error, or an empty string on success.
 static std::string convertToWgsl(const std::string& naga, const std::filesystem::path& workDir, const std::string& stem,
     const void* spirv, size_t spirvSize, std::string& wgsl)
@@ -105,11 +162,34 @@ static std::string convertToWgsl(const std::string& naga, const std::filesystem:
     constexpr std::string_view nagaFltMax = "340282350000000000000000000000000000000f";
     for (size_t at = wgsl.find(nagaFltMax); at != std::string::npos; at = wgsl.find(nagaFltMax, at))
         wgsl.replace(at, nagaFltMax.size(), "0x1.fffffep+127f");
+
+    // naga 22 can't read the diagnostic directive back, so the round trip goes before it.
+    const std::filesystem::path checkWgslPath = workDir / (stem + ".check.wgsl");
+    const std::filesystem::path checkSpvPath = workDir / (stem + ".check.spv");
+    writeAllBytes(checkWgslPath.string().c_str(), wgsl.data(), wgsl.size());
+    std::string checkWgslQuoted, checkSpvQuoted;
+    if (!shellQuote(checkWgslPath, checkWgslQuoted) || !shellQuote(checkSpvPath, checkSpvQuoted))
+        return "path-with-quote";
+    const std::string back = fmt::format("{} {} {} > {} 2>&1", nagaQuoted, checkWgslQuoted, checkSpvQuoted, logQuoted);
+    if (std::system(back.c_str()) != 0)
+        return "naga-roundtrip-failed: " + readAllText(logPath);
+    const std::string roundTrip = readAllText(checkSpvPath);
+    std::map<uint32_t, std::vector<uint32_t>> expected, actual;
+    if (!uniformLayouts(static_cast<const uint8_t*>(spirv), spirvSize, expected) ||
+        !uniformLayouts(reinterpret_cast<const uint8_t*>(roundTrip.data()), roundTrip.size(), actual))
+        return "layout-check: malformed SPIR-V";
+    for (const auto& [key, layout] : expected)
+    {
+        auto it = actual.find(key);
+        if (it == actual.end() || it->second != layout)
+            return fmt::format("layout-check: uniform block set {} binding {} has other member offsets in WGSL", key >> 16,
+                key & 0xFFFF);
+    }
+
     wgsl.insert(0, "diagnostic(off, derivative_uniformity);\n");
 
-    std::filesystem::remove(spvPath);
-    std::filesystem::remove(wgslPath);
-    std::filesystem::remove(logPath);
+    for (const auto& path : {spvPath, wgslPath, logPath, checkWgslPath, checkSpvPath})
+        std::filesystem::remove(path);
     return {};
 }
 
