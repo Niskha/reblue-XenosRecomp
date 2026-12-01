@@ -360,8 +360,14 @@ float4 sintTexcoord(uint mask, float4 value, uint semanticIndex)
 {
     if ((mask & (1u << semanticIndex)) != 0)
     {
+#ifdef __WEBGPU__
+        // WebGPU has no SSCALED formats and refuses an integer format at a float input, so the
+        // host binds SNORM: scale it back. Exact for -32767..32767; -32768 reads as -32767.
+        return round(value * 32767.0);
+#else
         int4 si = (int4(asuint(value)) << 16) >> 16;
         return float4(si);
+#endif
     }
     return value;
 }
